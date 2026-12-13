@@ -1,0 +1,424 @@
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException, StreamableFile } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import * as XLSX from 'xlsx';
+import { Brackets, DataSource, EntityManager, In, Repository, SelectQueryBuilder } from 'typeorm';
+import { HierarchyService } from '../users/hierarchy.service';
+import { LeadComment } from '../entities/lead-comment.entity';
+import { Lead } from '../entities/lead.entity';
+import { LeadHistory } from '../entities/lead-history.entity';
+import { LeadNote } from '../entities/lead-note.entity';
+import { LeadTask } from '../entities/lead-task.entity';
+import { User } from '../entities/user.entity';
+import { AssignLeadsDto, CreateLeadDto, ListLeadsQuery, UpdateLeadDto } from './lead.dto';
+import { mapImportRow } from './lead-import';
+
+const LEAD_FIELD_KEYS = [
+  'firstName',
+  'lastName',
+  'email',
+  'phone',
+  'whatsapp',
+  'fax',
+  'company',
+  'country',
+  'city',
+  'source',
+  'campaign',
+  'affiliate',
+] as const;
+type LeadFieldKey = (typeof LEAD_FIELD_KEYS)[number];
+type LeadFieldValues = Record<LeadFieldKey, string | null>;
+
+const MAX_IMPORT_ROWS = 5000;
+
+/** Allocates the next 6-digit lead number for a tenant. Must run inside a transaction. */
+export async function nextLeadNo(manager: EntityManager, tenantId: string): Promise<string> {
+  const rows: { lead_seq: number }[] = await manager.query(
+    'SELECT lead_seq FROM tenants WHERE id = $1 FOR UPDATE',
+    [tenantId],
+  );
+  if (rows.length === 0) throw new NotFoundException('Tenant not found');
+  const next = Number(rows[0].lead_seq) + 1;
+  if (next > 999999) throw new BadRequestException('Lead number range is exhausted');
+  await manager.query('UPDATE tenants SET lead_seq = $2 WHERE id = $1', [tenantId, next]);
+  return String(next).padStart(6, '0');
+}
+
+@Injectable()
+export class LeadsService {
+  constructor(
+    @InjectRepository(Lead) private readonly leads: Repository<Lead>,
+    @InjectRepository(User) private readonly users: Repository<User>,
+    @InjectRepository(LeadComment) private readonly comments: Repository<LeadComment>,
+    @InjectRepository(LeadNote) private readonly notes: Repository<LeadNote>,
+    @InjectRepository(LeadHistory) private readonly history: Repository<LeadHistory>,
+    @InjectRepository(LeadTask) private readonly tasks: Repository<LeadTask>,
+    private readonly hierarchy: HierarchyService,
+    private readonly dataSource: DataSource,
+  ) {}
+
+  /** Leads the actor may see: all for super admins, their team for admins/managers, own for sales. */
+  private async visibleLeads(actor: User): Promise<SelectQueryBuilder<Lead>> {
+    const qb = this.leads.createQueryBuilder('l').where('l.tenantId = :tenantId', { tenantId: actor.tenantId });
+    const ownerIds = await this.hierarchy.visibleOwnerIds(actor);
+    if (ownerIds) qb.andWhere('l.ownerId IN (:...ownerIds)', { ownerIds });
+    return qb;
+  }
+
+  async findVisible(actor: User, id: string): Promise<Lead> {
+    const lead = await (await this.visibleLeads(actor)).andWhere('l.id = :id', { id }).getOne();
+    if (!lead) throw new NotFoundException('Lead not found');
+    return lead;
+  }
+
+  async list(actor: User, query: ListLeadsQuery) {
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 25;
+    const qb = (await this.visibleLeads(actor))
+      .orderBy('l.createdAt', 'DESC')
+      .skip((page - 1) * pageSize)
+      .take(pageSize);
+
+    if (query.search?.trim()) {
+      const term = `%${query.search.trim()}%`;
+      qb.andWhere(
+        new Brackets((b) =>
+          b
+            .where('l.firstName ILIKE :term', { term })
+            .orWhere('l.lastName ILIKE :term', { term })
+            .orWhere('l.email ILIKE :term', { term })
+            .orWhere('l.phone ILIKE :term', { term })
+            .orWhere('l.leadNo ILIKE :term', { term }),
+        ),
+      );
+    }
+    if (query.status) qb.andWhere('l.status = :status', { status: query.status });
+    if (query.ownerId) qb.andWhere('l.ownerId = :ownerId', { ownerId: query.ownerId });
+    if (query.campaign) qb.andWhere('l.campaign = :campaign', { campaign: query.campaign });
+    if (query.affiliate) qb.andWhere('l.affiliate = :affiliate', { affiliate: query.affiliate });
+
+    const [items, total] = await qb.getManyAndCount();
+    const owners = await this.userNames(items.map((l) => l.ownerId));
+    return { data: items.map((l) => this.toRow(l, owners)), total, page, pageSize };
+  }
+
+  async detail(actor: User, id: string) {
+    const lead = await this.findVisible(actor, id);
+    const [comments, notes, tasks, history] = await Promise.all([
+      this.comments.find({ where: { leadId: id }, order: { createdAt: 'DESC' } }),
+      this.notes.find({ where: { leadId: id }, order: { createdAt: 'DESC' } }),
+      this.tasks.find({ where: { leadId: id }, order: { dueAt: 'ASC' } }),
+      this.history.find({ where: { leadId: id }, order: { createdAt: 'DESC' }, take: 200 }),
+    ]);
+
+    const names = await this.userNames([
+      lead.ownerId,
+      lead.createdById,
+      ...comments.map((c) => c.authorId),
+      ...notes.map((n) => n.authorId),
+      ...history.map((h) => h.actorId),
+    ]);
+
+    return {
+      lead: this.toRow(lead, names),
+      createdByName: lead.createdById ? names.get(lead.createdById) ?? null : null,
+      comments: comments.map((c) => ({ id: c.id, body: c.body, authorName: this.nameOf(names, c.authorId), createdAt: c.createdAt })),
+      notes: notes.map((n) => ({ id: n.id, body: n.body, authorName: this.nameOf(names, n.authorId), createdAt: n.createdAt })),
+      tasks: tasks.map((t) => ({ id: t.id, title: t.title, description: t.description, dueAt: t.dueAt, remindAt: t.remindAt, status: t.status })),
+      history: history.map((h) => ({ id: h.id, action: h.action, details: h.details, actorName: this.nameOf(names, h.actorId), createdAt: h.createdAt })),
+    };
+  }
+
+  async create(actor: User, dto: CreateLeadDto) {
+    if (!dto.firstName?.trim()) throw new BadRequestException('First name is required');
+    const owner = await this.ensureAssignable(actor, dto.ownerId ?? actor.id);
+
+    const lead = await this.dataSource.transaction(async (manager) => {
+      const leadNo = await nextLeadNo(manager, actor.tenantId);
+      const saved = await manager.save(
+        manager.create(Lead, {
+          ...this.normalizeFields(dto),
+          firstName: dto.firstName.trim(),
+          tenantId: actor.tenantId,
+          leadNo,
+          status: 'new',
+          ownerId: owner.id,
+          createdById: actor.id,
+        }),
+      );
+      await manager.insert(LeadHistory, this.historyEntry(saved, actor, 'created', { leadNo }));
+      return saved;
+    });
+    return this.toRow(lead, await this.userNames([lead.ownerId]));
+  }
+
+  async update(actor: User, id: string, dto: UpdateLeadDto) {
+    const lead = await this.findVisible(actor, id);
+    const changes = this.applyFields(lead, dto);
+    if (Object.keys(changes).length === 0) return this.toRow(lead, await this.userNames([lead.ownerId]));
+
+    await this.dataSource.transaction(async (manager) => {
+      await manager.save(lead);
+      await manager.insert(LeadHistory, this.historyEntry(lead, actor, 'updated', { changes }));
+    });
+    return this.toRow(lead, await this.userNames([lead.ownerId]));
+  }
+
+  async changeStatus(actor: User, id: string, status: string) {
+    const lead = await this.findVisible(actor, id);
+    if (lead.status === status) return this.toRow(lead, await this.userNames([lead.ownerId]));
+    const from = lead.status;
+    lead.status = status;
+
+    await this.dataSource.transaction(async (manager) => {
+      await manager.save(lead);
+      await manager.insert(LeadHistory, this.historyEntry(lead, actor, 'status_changed', { from, to: status }));
+    });
+    return this.toRow(lead, await this.userNames([lead.ownerId]));
+  }
+
+  async assign(actor: User, dto: AssignLeadsDto) {
+    const owner = await this.ensureAssignable(actor, dto.ownerId);
+    const requested = [...new Set(dto.leadIds)];
+    const found = await (await this.visibleLeads(actor)).andWhere('l.id IN (:...ids)', { ids: requested }).getMany();
+    const toMove = found.filter((lead) => lead.ownerId !== owner.id);
+
+    await this.dataSource.transaction(async (manager) => {
+      for (const lead of toMove) {
+        const from = lead.ownerId;
+        lead.ownerId = owner.id;
+        await manager.save(lead);
+        await manager.insert(LeadHistory, this.historyEntry(lead, actor, 'assigned', { from, to: owner.id }));
+      }
+    });
+    return { updated: toMove.length, skipped: requested.length - found.length };
+  }
+
+  async addComment(actor: User, id: string, body: string) {
+    const lead = await this.findVisible(actor, id);
+    const comment = await this.comments.save(
+      this.comments.create({ tenantId: actor.tenantId, leadId: lead.id, authorId: actor.id, body: body.trim() }),
+    );
+    await this.history.insert(this.historyEntry(lead, actor, 'comment_added', { commentId: comment.id }));
+    return { id: comment.id, body: comment.body, authorName: actor.name, createdAt: comment.createdAt };
+  }
+
+  async addNote(actor: User, id: string, body: string) {
+    const lead = await this.findVisible(actor, id);
+    const note = await this.notes.save(
+      this.notes.create({ tenantId: actor.tenantId, leadId: lead.id, authorId: actor.id, body: body.trim() }),
+    );
+    await this.history.insert(this.historyEntry(lead, actor, 'note_added', { noteId: note.id }));
+    return { id: note.id, body: note.body, authorName: actor.name, createdAt: note.createdAt };
+  }
+
+  async remove(actor: User, id: string) {
+    const lead = await this.findVisible(actor, id);
+    await this.leads.delete({ id: lead.id, tenantId: actor.tenantId });
+    return { deleted: true };
+  }
+
+  async stats(actor: User) {
+    const base = async () => (await this.visibleLeads(actor));
+    const total = await (await base()).getCount();
+
+    const byStatus: { status: string; count: string }[] = await (await base())
+      .select('l.status', 'status')
+      .addSelect('COUNT(*)', 'count')
+      .groupBy('l.status')
+      .getRawMany();
+
+    const byCampaign: { name: string; count: string }[] = await (await base())
+      .select("COALESCE(l.campaign, 'Unassigned')", 'name')
+      .addSelect('COUNT(*)', 'count')
+      .groupBy("COALESCE(l.campaign, 'Unassigned')")
+      .getRawMany();
+
+    const byAffiliate: { name: string; count: string }[] = await (await base())
+      .select("COALESCE(l.affiliate, 'Unassigned')", 'name')
+      .addSelect('COUNT(*)', 'count')
+      .groupBy("COALESCE(l.affiliate, 'Unassigned')")
+      .getRawMany();
+
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const newToday = await (await base()).andWhere('l.createdAt >= :start', { start: startOfToday }).getCount();
+
+    const ownerIds = await this.hierarchy.visibleOwnerIds(actor);
+    const teamSize = ownerIds ? ownerIds.length : await this.users.count({ where: { tenantId: actor.tenantId } });
+
+    return {
+      total,
+      newToday,
+      teamSize,
+      byStatus: byStatus.map((r) => ({ status: r.status, count: Number(r.count) })),
+      byCampaign: byCampaign.map((r) => ({ name: r.name, count: Number(r.count) })).sort((a, b) => b.count - a.count),
+      byAffiliate: byAffiliate.map((r) => ({ name: r.name, count: Number(r.count) })).sort((a, b) => b.count - a.count),
+    };
+  }
+
+  async exportLeads(actor: User, format: 'csv' | 'xlsx') {
+    const leads = await (await this.visibleLeads(actor)).orderBy('l.leadNo', 'ASC').getMany();
+    const owners = await this.userNames(leads.map((l) => l.ownerId));
+    const rows = leads.map((l) => ({
+      'Lead ID': l.leadNo,
+      'First Name': l.firstName,
+      'Last Name': l.lastName ?? '',
+      Email: l.email ?? '',
+      Phone: l.phone ?? '',
+      WhatsApp: l.whatsapp ?? '',
+      Fax: l.fax ?? '',
+      Company: l.company ?? '',
+      Country: l.country ?? '',
+      City: l.city ?? '',
+      Status: l.status,
+      Source: l.source ?? '',
+      Campaign: l.campaign ?? '',
+      Affiliate: l.affiliate ?? '',
+      Owner: owners.get(l.ownerId) ?? '',
+      'Created At': l.createdAt.toISOString(),
+      'Updated At': l.updatedAt.toISOString(),
+    }));
+
+    const sheet = XLSX.utils.json_to_sheet(rows);
+    const stamp = new Date().toISOString().slice(0, 10);
+    if (format === 'csv') {
+      return new StreamableFile(Buffer.from(XLSX.utils.sheet_to_csv(sheet), 'utf-8'), {
+        type: 'text/csv; charset=utf-8',
+        disposition: `attachment; filename="leads-${stamp}.csv"`,
+      });
+    }
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, sheet, 'Leads');
+    const buffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+    return new StreamableFile(buffer, {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      disposition: `attachment; filename="leads-${stamp}.xlsx"`,
+    });
+  }
+
+  async importLeads(actor: User, file: Buffer) {
+    const workbook = XLSX.read(file, { type: 'buffer' });
+    const sheet = workbook.Sheets[workbook.SheetNames[0]];
+    if (!sheet) throw new BadRequestException('The file contains no sheets');
+    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+    if (rows.length > MAX_IMPORT_ROWS) throw new BadRequestException(`Import is limited to ${MAX_IMPORT_ROWS} rows`);
+
+    const ownerIds = await this.hierarchy.visibleOwnerIds(actor);
+    const reachable = await this.users.find({
+      where: ownerIds ? { tenantId: actor.tenantId, id: In(ownerIds) } : { tenantId: actor.tenantId },
+    });
+    const ownerByEmail = new Map<string, string>(
+      reachable.filter((u) => u.status === 'active').map((u): [string, string] => [u.email.toLowerCase(), u.id]),
+    );
+
+    const skipped: string[] = [];
+    const warnings: string[] = [];
+    let created = 0;
+
+    await this.dataSource.transaction(async (manager) => {
+      for (let i = 0; i < rows.length; i++) {
+        const row = mapImportRow(rows[i]);
+        const rowLabel = `Row ${i + 2}`;
+        if (!row) {
+          skipped.push(`${rowLabel}: missing name`);
+          continue;
+        }
+
+        let ownerId = actor.id;
+        if (row.ownerEmail) {
+          const found = ownerByEmail.get(row.ownerEmail);
+          if (found) ownerId = found;
+          else warnings.push(`${rowLabel}: owner ${row.ownerEmail} is outside your team, assigned to you`);
+        }
+
+        const { ownerEmail: _ownerEmail, ...fields } = row;
+        const leadNo = await nextLeadNo(manager, actor.tenantId);
+        const saved = await manager.save(
+          manager.create(Lead, { ...fields, tenantId: actor.tenantId, leadNo, ownerId, createdById: actor.id }),
+        );
+        await manager.insert(LeadHistory, this.historyEntry(saved, actor, 'imported', { leadNo }));
+        created++;
+      }
+    });
+
+    return { created, skipped, warnings: warnings.slice(0, 100) };
+  }
+
+  /** Target owner must exist, be active, and be inside the actor's team. */
+  private async ensureAssignable(actor: User, ownerId: string): Promise<User> {
+    const ids = await this.hierarchy.visibleOwnerIds(actor);
+    if (ids && !ids.includes(ownerId)) throw new ForbiddenException('Owner is outside your team');
+    const owner = await this.users.findOne({ where: { id: ownerId, tenantId: actor.tenantId, status: 'active' } });
+    if (!owner) throw new BadRequestException('Owner not found');
+    return owner;
+  }
+
+  private normalizeFields(dto: Partial<LeadFieldValues>): Partial<LeadFieldValues> {
+    const out: Partial<LeadFieldValues> = {};
+    for (const key of LEAD_FIELD_KEYS) {
+      const value = dto[key];
+      if (value === undefined) continue;
+      out[key] = typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+    }
+    return out;
+  }
+
+  /** Applies provided fields and returns what changed, for the history log. */
+  private applyFields(lead: Lead, dto: UpdateLeadDto): Record<string, { from: unknown; to: unknown }> {
+    const target = lead as unknown as LeadFieldValues;
+    const changes: Record<string, { from: unknown; to: unknown }> = {};
+    const next = this.normalizeFields(dto as Partial<LeadFieldValues>);
+
+    for (const key of LEAD_FIELD_KEYS) {
+      if (!(key in next)) continue;
+      const value = next[key] ?? null;
+      if (key === 'firstName' && value === null) continue;
+      if (target[key] !== value) {
+        changes[key] = { from: target[key], to: value };
+        target[key] = value;
+      }
+    }
+    return changes;
+  }
+
+  private historyEntry(lead: Lead, actor: User, action: string, details: Record<string, unknown>) {
+    return { tenantId: actor.tenantId, leadId: lead.id, actorId: actor.id, action, details };
+  }
+
+  private toRow(lead: Lead, owners: Map<string, string>) {
+    return {
+      id: lead.id,
+      leadNo: lead.leadNo,
+      name: [lead.firstName, lead.lastName].filter(Boolean).join(' '),
+      firstName: lead.firstName,
+      lastName: lead.lastName,
+      email: lead.email,
+      phone: lead.phone,
+      whatsapp: lead.whatsapp,
+      fax: lead.fax,
+      company: lead.company,
+      country: lead.country,
+      city: lead.city,
+      status: lead.status,
+      source: lead.source,
+      campaign: lead.campaign,
+      affiliate: lead.affiliate,
+      ownerId: lead.ownerId,
+      ownerName: owners.get(lead.ownerId) ?? '',
+      createdAt: lead.createdAt,
+      updatedAt: lead.updatedAt,
+    };
+  }
+
+  private async userNames(ids: (string | null | undefined)[]): Promise<Map<string, string>> {
+    const unique = [...new Set(ids.filter((id): id is string => !!id))];
+    if (unique.length === 0) return new Map();
+    const rows = await this.users.find({ where: { id: In(unique) }, select: ['id', 'name'] });
+    return new Map(rows.map((u): [string, string] => [u.id, u.name]));
+  }
+
+  private nameOf(names: Map<string, string>, id: string | null): string {
+    return (id && names.get(id)) || 'System';
+  }
+}
