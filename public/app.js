@@ -1,4 +1,5 @@
 const STATUSES = ['new', 'contacted', 'qualified', 'proposal', 'won', 'lost'];
+const PAGE_SIZES = [10, 20, 30, 50, 100, 200, 500];
 const ROLE_LABEL = { super_admin: 'Super Admin', admin: 'Admin', manager: 'Manager', sales: 'Sales' };
 // A user must report to exactly one level above their own role.
 const PARENT_ROLE = { admin: 'super_admin', manager: 'admin', sales: 'manager' };

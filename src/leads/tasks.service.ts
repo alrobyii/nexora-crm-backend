@@ -26,6 +26,7 @@ export class TasksService {
 
     const task = await this.tasks.save(
       this.tasks.create({
+        tenantId: actor.tenantId,
         leadId: lead.id,
         ownerId: actor.id,
         title: dto.title.trim(),

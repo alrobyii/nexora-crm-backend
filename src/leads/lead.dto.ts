@@ -127,8 +127,8 @@ export class ListLeadsQuery {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  @Max(100)
-  pageSize?: number = 25;
+  @Max(500)
+  pageSize?: number = 20;
 
   @IsOptional()
   @IsString()
