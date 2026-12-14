@@ -62,4 +62,26 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
   ],
 };
 
-export const LEAD_STATUSES = ['new', 'contacted', 'qualified', 'proposal', 'won', 'lost'] as const;
+export const LEAD_STATUSES = [
+  'new',
+  'contacted',
+  'qualified',
+  'proposal',
+  'won',
+  'lost',
+  'Fresh',
+  'New',
+  'Follow Up',
+  'Call Later',
+  'Call Back',
+  'No ANswer',
+  'Intersted',
+  'Interested',
+  'FTD',
+  'Will Deposit',
+  'Not Intersted',
+  'Not Interested',
+  'Wrong Info',
+  'Duplicate',
+  'Moved',
+] as const;

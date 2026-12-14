@@ -39,6 +39,32 @@ const clean = (value: unknown): string | null => {
   return text === '' ? null : text;
 };
 
+export const cellText = (value: unknown): string => String(value ?? '').trim();
+
+/** Digits only, for matching phone numbers across files. */
+export const digitsOnly = (value: unknown): string => cellText(value).replace(/\D/g, '');
+
+/** Converts an Excel serial date (or a parsable string) to a Date; null when empty or invalid. */
+export function excelToDate(value: unknown): Date | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return new Date(Math.round((value - 25569) * 86400000));
+  const str = cellText(value);
+  if (!str) return null;
+  const parsed = new Date(str);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/** Turns note HTML (br and span tags) into plain text with line breaks. */
+export function htmlToText(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .join('\n');
+}
+
 /** Maps a spreadsheet row (any header casing or alias) to a lead. Returns null when no name is present. */
 export function mapImportRow(raw: Record<string, unknown>): ImportedLead | null {
   const normalized: Record<string, unknown> = {};

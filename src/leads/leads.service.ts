@@ -10,7 +10,7 @@ import { LeadNote } from '../entities/lead-note.entity';
 import { LeadTask } from '../entities/lead-task.entity';
 import { User } from '../entities/user.entity';
 import { AssignLeadsDto, CreateLeadDto, ListLeadsQuery, UpdateLeadDto } from './lead.dto';
-import { mapImportRow } from './lead-import';
+import { cellText, digitsOnly, excelToDate, htmlToText, mapImportRow } from './lead-import';
 
 const LEAD_FIELD_KEYS = [
   'firstName',
@@ -297,12 +297,139 @@ export class LeadsService {
     });
   }
 
+  /** Imports a notes export: one row per note, grouped into one lead per phone or email. */
+  private async importNotesExport(actor: User, rows: Record<string, unknown>[]) {
+    const ownerIds = await this.hierarchy.visibleOwnerIds(actor);
+    const reachable = await this.users.find({
+      where: ownerIds ? { tenantId: actor.tenantId, id: In(ownerIds) } : { tenantId: actor.tenantId },
+    });
+    const userByName = new Map<string, string>(
+      reachable.filter((u) => u.status === 'active').map((u): [string, string] => [u.name.trim().toLowerCase(), u.id]),
+    );
+    const unmatchedNames = new Set<string>();
+    const idForName = (name: string): string | null => {
+      const value = cellText(name);
+      if (!value) return null;
+      const found = userByName.get(value.toLowerCase());
+      if (!found) unmatchedNames.add(value);
+      return found ?? null;
+    };
+
+    const existing: { phone: string | null; email: string | null }[] = await this.dataSource.query(
+      'SELECT phone, lower(email) AS email FROM leads WHERE tenant_id = $1',
+      [actor.tenantId],
+    );
+    const knownPhones = new Set(existing.map((r) => digitsOnly(r.phone)).filter(Boolean));
+    const knownEmails = new Set(existing.map((r) => cellText(r.email)).filter(Boolean));
+
+    const grouped = new Map<string, Record<string, unknown>[]>();
+    let unkeyed = 0;
+    for (const row of rows) {
+      const phone = digitsOnly(row['Phone']);
+      const email = cellText(row['Email']).toLowerCase();
+      const name = `${cellText(row['First Name'])} ${cellText(row['Last Name'])}`.trim().toLowerCase();
+      const key = phone ? `p:${phone}` : email ? `e:${email}` : name ? `n:${name}` : null;
+      if (!key) {
+        unkeyed++;
+        continue;
+      }
+      const list = grouped.get(key);
+      if (list) list.push(row);
+      else grouped.set(key, [row]);
+    }
+
+    let duplicates = 0;
+    const toCreate: {
+      fields: Omit<Lead, 'id' | 'tenantId' | 'leadNo' | 'ownerId' | 'createdById' | 'createdAt' | 'updatedAt'>;
+      ownerId: string;
+      createdAt: Date;
+      notes: { body: string; authorId: string; createdAt: Date }[];
+    }[] = [];
+
+    for (const list of grouped.values()) {
+      const byNoteTime = [...list].sort(
+        (a, b) => (excelToDate(a['Created Time (Notes)'])?.getTime() ?? 0) - (excelToDate(b['Created Time (Notes)'])?.getTime() ?? 0),
+      );
+      const base = byNoteTime[0];
+      const phone = digitsOnly(base['Phone']);
+      const email = cellText(base['Email']).toLowerCase();
+      if ((phone && knownPhones.has(phone)) || (email && knownEmails.has(email))) {
+        duplicates++;
+        continue;
+      }
+
+      const createdAt = excelToDate(base['Created Time']) ?? new Date();
+      const status = [...byNoteTime].reverse().map((r) => cellText(r['Lead Status'])).find(Boolean) ?? 'new';
+      const ownerName = byNoteTime.map((r) => cellText(r['Lead Owner'])).find(Boolean) ?? '';
+      const ownerId = idForName(ownerName) ?? actor.id;
+      const notes = byNoteTime.flatMap((r) => {
+        const body = htmlToText(cellText(r['Note Content']));
+        if (!body) return [];
+        const authorId = idForName(cellText(r['Note Owner'])) ?? actor.id;
+        return [{ body, authorId, createdAt: excelToDate(r['Created Time (Notes)']) ?? createdAt }];
+      });
+
+      toCreate.push({
+        fields: {
+          firstName: cellText(base['First Name']) || cellText(base['Last Name']) || '(no name)',
+          lastName: cellText(base['Last Name']) || null,
+          email: email || null,
+          phone: cellText(base['Phone']) || null,
+          whatsapp: null,
+          fax: cellText(base['Fax']) || null,
+          company: cellText(base['Company']) || null,
+          country: null,
+          city: null,
+          status,
+          source: cellText(base['Lead Source']) || null,
+          campaign: null,
+          affiliate: null,
+        },
+        ownerId,
+        createdAt,
+        notes,
+      });
+    }
+
+    await this.dataSource.transaction(async (manager) => {
+      for (const item of toCreate) {
+        const leadNo = await nextLeadNo(manager, actor.tenantId);
+        const saved = await manager.save(
+          manager.create(Lead, {
+            ...item.fields,
+            tenantId: actor.tenantId,
+            leadNo,
+            ownerId: item.ownerId,
+            createdById: actor.id,
+            createdAt: item.createdAt,
+          }),
+        );
+        if (item.notes.length > 0) {
+          await manager.insert(
+            LeadNote,
+            item.notes.map((n) => ({ tenantId: actor.tenantId, leadId: saved.id, authorId: n.authorId, body: n.body, createdAt: n.createdAt })),
+          );
+        }
+        await manager.insert(LeadHistory, this.historyEntry(saved, actor, 'imported', { leadNo }));
+      }
+    });
+
+    const warnings = [...unmatchedNames].map((name) => `User "${name}" not found in CRM, assigned to you`);
+    return {
+      created: toCreate.length,
+      duplicates,
+      skipped: unkeyed > 0 ? [`${unkeyed} rows without phone, email or name`] : [],
+      warnings: warnings.slice(0, 100),
+    };
+  }
+
   async importLeads(actor: User, file: Buffer) {
     const workbook = XLSX.read(file, { type: 'buffer' });
     const sheet = workbook.Sheets[workbook.SheetNames[0]];
     if (!sheet) throw new BadRequestException('The file contains no sheets');
     const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
     if (rows.length > MAX_IMPORT_ROWS) throw new BadRequestException(`Import is limited to ${MAX_IMPORT_ROWS} rows`);
+    if (rows.length > 0 && 'Note Content' in rows[0]) return this.importNotesExport(actor, rows);
 
     const ownerIds = await this.hierarchy.visibleOwnerIds(actor);
     const reachable = await this.users.find({
