@@ -17,7 +17,7 @@ import { CurrentUser, RequirePermissions } from '../common/decorators';
 import { Permission } from '../common/permissions';
 import { User } from '../entities/user.entity';
 import { TasksService } from './tasks.service';
-import { AssignLeadsDto, ChangeStatusDto, CreateLeadDto, CreateTaskDto, ListLeadsQuery, TextBodyDto, UpdateLeadDto } from './lead.dto';
+import { AssignLeadsDto, BulkStatusDto, BulkTargetDto, ChangeStatusDto, CreateLeadDto, CreateTaskDto, ListLeadsQuery, TextBodyDto, UpdateLeadDto } from './lead.dto';
 import { LeadsService } from './leads.service';
 
 @Controller('leads')
@@ -64,6 +64,18 @@ export class LeadsController {
   @RequirePermissions(Permission.LEADS_ASSIGN)
   assign(@CurrentUser() user: User, @Body() dto: AssignLeadsDto) {
     return this.leads.assign(user, dto);
+  }
+
+  @Post('bulk/status')
+  @RequirePermissions(Permission.LEADS_STATUS)
+  bulkStatus(@CurrentUser() user: User, @Body() dto: BulkStatusDto) {
+    return this.leads.bulkStatus(user, dto);
+  }
+
+  @Post('bulk/delete')
+  @RequirePermissions(Permission.LEADS_DELETE)
+  bulkDelete(@CurrentUser() user: User, @Body() dto: BulkTargetDto) {
+    return this.leads.bulkDelete(user, dto);
   }
 
   @Post()

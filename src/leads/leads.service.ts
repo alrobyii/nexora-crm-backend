@@ -9,7 +9,7 @@ import { LeadHistory } from '../entities/lead-history.entity';
 import { LeadNote } from '../entities/lead-note.entity';
 import { LeadTask } from '../entities/lead-task.entity';
 import { User } from '../entities/user.entity';
-import { AssignLeadsDto, CreateLeadDto, ListLeadsQuery, UpdateLeadDto } from './lead.dto';
+import { AssignLeadsDto, BulkStatusDto, BulkTargetDto, CreateLeadDto, LeadFilterDto, ListLeadsQuery, UpdateLeadDto } from './lead.dto';
 import { cellText, digitsOnly, excelToDate, htmlToText, mapImportRow } from './lead-import';
 
 const LEAD_FIELD_KEYS = [
@@ -30,6 +30,14 @@ type LeadFieldKey = (typeof LEAD_FIELD_KEYS)[number];
 type LeadFieldValues = Record<LeadFieldKey, string | null>;
 
 const MAX_IMPORT_ROWS = 5000;
+const MAX_BULK_TARGETS = 10000;
+const BULK_CHUNK = 500;
+
+function chunk<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
 
 /** Allocates the next 6-digit lead number for a tenant. Must run inside a transaction. */
 export async function nextLeadNo(manager: EntityManager, tenantId: string): Promise<string> {
@@ -71,16 +79,10 @@ export class LeadsService {
     return lead;
   }
 
-  async list(actor: User, query: ListLeadsQuery) {
-    const page = query.page ?? 1;
-    const pageSize = query.pageSize ?? 25;
-    const qb = (await this.visibleLeads(actor))
-      .orderBy('l.createdAt', 'DESC')
-      .skip((page - 1) * pageSize)
-      .take(pageSize);
-
-    if (query.search?.trim()) {
-      const term = `%${query.search.trim()}%`;
+  /** Applies the shared lead filters; `tenantId` scopes the origin subquery. */
+  private applyFilters(qb: SelectQueryBuilder<Lead>, f: LeadFilterDto, tenantId: string): SelectQueryBuilder<Lead> {
+    if (f.search?.trim()) {
+      const term = `%${f.search.trim()}%`;
       qb.andWhere(
         new Brackets((b) =>
           b
@@ -92,10 +94,33 @@ export class LeadsService {
         ),
       );
     }
-    if (query.status) qb.andWhere('l.status = :status', { status: query.status });
-    if (query.ownerId) qb.andWhere('l.ownerId = :ownerId', { ownerId: query.ownerId });
-    if (query.campaign) qb.andWhere('l.campaign = :campaign', { campaign: query.campaign });
-    if (query.affiliate) qb.andWhere('l.affiliate = :affiliate', { affiliate: query.affiliate });
+    if (f.status) qb.andWhere('l.status = :status', { status: f.status });
+    if (f.ownerId) qb.andWhere('l.ownerId = :ownerId', { ownerId: f.ownerId });
+    if (f.campaign) qb.andWhere('l.campaign = :campaign', { campaign: f.campaign });
+    if (f.affiliate) qb.andWhere('l.affiliate = :affiliate', { affiliate: f.affiliate });
+    if (f.source) qb.andWhere('l.source = :source', { source: f.source });
+    if (f.country) qb.andWhere('l.country = :country', { country: f.country });
+    if (f.createdFrom) qb.andWhere('l.createdAt >= :createdFrom', { createdFrom: new Date(f.createdFrom) });
+    if (f.createdTo) {
+      const end = new Date(f.createdTo);
+      // A date-only value includes the whole day.
+      if (f.createdTo.length === 10) end.setUTCDate(end.getUTCDate() + 1);
+      qb.andWhere('l.createdAt < :createdTo', { createdTo: end });
+    }
+    if (f.origin === 'imported') {
+      qb.andWhere("l.id IN (SELECT h.lead_id FROM lead_history h WHERE h.tenant_id = :tenantId AND h.action = 'imported')", { tenantId });
+    }
+    return qb;
+  }
+
+  async list(actor: User, query: ListLeadsQuery) {
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 25;
+    const qb = this.applyFilters(
+      (await this.visibleLeads(actor)).orderBy('l.createdAt', 'DESC').skip((page - 1) * pageSize).take(pageSize),
+      query,
+      actor.tenantId,
+    );
 
     const [items, total] = await qb.getManyAndCount();
     const owners = await this.userNames(items.map((l) => l.ownerId));
@@ -177,21 +202,61 @@ export class LeadsService {
     return this.toRow(lead, await this.userNames([lead.ownerId]));
   }
 
+  /** Leads targeted by IDs or by filter, limited to what the actor can see. */
+  private async targetLeads(actor: User, target: BulkTargetDto): Promise<{ leads: Lead[]; requested: number }> {
+    const qb = await this.visibleLeads(actor);
+    if (target.leadIds?.length) {
+      const ids = [...new Set(target.leadIds)];
+      const leads = await qb.andWhere('l.id IN (:...ids)', { ids }).getMany();
+      return { leads, requested: ids.length };
+    }
+    if (!target.filter) throw new BadRequestException('Select at least one lead');
+    const leads = await this.applyFilters(qb, target.filter, actor.tenantId).take(MAX_BULK_TARGETS + 1).getMany();
+    if (leads.length > MAX_BULK_TARGETS) throw new BadRequestException(`Too many leads (over ${MAX_BULK_TARGETS}); narrow the filter`);
+    return { leads, requested: leads.length };
+  }
+
   async assign(actor: User, dto: AssignLeadsDto) {
     const owner = await this.ensureAssignable(actor, dto.ownerId);
-    const requested = [...new Set(dto.leadIds)];
-    const found = await (await this.visibleLeads(actor)).andWhere('l.id IN (:...ids)', { ids: requested }).getMany();
-    const toMove = found.filter((lead) => lead.ownerId !== owner.id);
+    const { leads, requested } = await this.targetLeads(actor, dto);
+    const toMove = leads.filter((lead) => lead.ownerId !== owner.id);
 
     await this.dataSource.transaction(async (manager) => {
-      for (const lead of toMove) {
-        const from = lead.ownerId;
-        lead.ownerId = owner.id;
-        await manager.save(lead);
-        await manager.insert(LeadHistory, this.historyEntry(lead, actor, 'assigned', { from, to: owner.id }));
+      for (const part of chunk(toMove, BULK_CHUNK)) {
+        await manager.update(Lead, { id: In(part.map((l) => l.id)) }, { ownerId: owner.id });
+        await manager.insert(
+          LeadHistory,
+          part.map((lead) => this.historyEntry(lead, actor, 'assigned', { from: lead.ownerId, to: owner.id })),
+        );
       }
     });
-    return { updated: toMove.length, skipped: requested.length - found.length };
+    return { updated: toMove.length, skipped: requested - leads.length };
+  }
+
+  async bulkStatus(actor: User, dto: BulkStatusDto) {
+    const { leads } = await this.targetLeads(actor, dto);
+    const toChange = leads.filter((lead) => lead.status !== dto.status);
+
+    await this.dataSource.transaction(async (manager) => {
+      for (const part of chunk(toChange, BULK_CHUNK)) {
+        await manager.update(Lead, { id: In(part.map((l) => l.id)) }, { status: dto.status });
+        await manager.insert(
+          LeadHistory,
+          part.map((lead) => this.historyEntry(lead, actor, 'status_changed', { from: lead.status, to: dto.status })),
+        );
+      }
+    });
+    return { updated: toChange.length, unchanged: leads.length - toChange.length };
+  }
+
+  async bulkDelete(actor: User, dto: BulkTargetDto) {
+    const { leads } = await this.targetLeads(actor, dto);
+    await this.dataSource.transaction(async (manager) => {
+      for (const part of chunk(leads, BULK_CHUNK)) {
+        await manager.delete(Lead, { tenantId: actor.tenantId, id: In(part.map((l) => l.id)) });
+      }
+    });
+    return { deleted: leads.length };
   }
 
   async addComment(actor: User, id: string, body: string) {

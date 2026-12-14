@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsArray, IsDateString, IsEmail, IsIn, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min, ArrayMinSize } from 'class-validator';
+import { IsArray, IsDateString, IsEmail, IsIn, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min, ArrayMaxSize, ValidateNested } from 'class-validator';
 import { LEAD_STATUSES } from '../common/permissions';
 
 const STATUS_VALUES = [...LEAD_STATUSES];
@@ -78,14 +78,75 @@ export class ChangeStatusDto {
   status: string;
 }
 
-export class AssignLeadsDto {
-  @IsArray()
-  @ArrayMinSize(1)
-  @IsUUID('all', { each: true })
-  leadIds: string[];
+export class LeadFilterDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  search?: string;
 
+  @IsOptional()
+  @IsIn(STATUS_VALUES)
+  status?: string;
+
+  @IsOptional()
+  @IsUUID()
+  ownerId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  campaign?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  affiliate?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  source?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  country?: string;
+
+  @IsOptional()
+  @IsDateString()
+  createdFrom?: string;
+
+  @IsOptional()
+  @IsDateString()
+  createdTo?: string;
+
+  @IsOptional()
+  @IsIn(['imported'])
+  origin?: string;
+}
+
+/** Either explicit lead IDs or a filter (applied to every matching lead). */
+export class BulkTargetDto {
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10000)
+  @IsUUID('all', { each: true })
+  leadIds?: string[];
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => LeadFilterDto)
+  filter?: LeadFilterDto;
+}
+
+export class AssignLeadsDto extends BulkTargetDto {
   @IsUUID()
   ownerId: string;
+}
+
+export class BulkStatusDto extends BulkTargetDto {
+  @IsIn(STATUS_VALUES)
+  status: string;
 }
 
 export class TextBodyDto {
@@ -116,7 +177,7 @@ export class UpdateTaskDto {
   status: string;
 }
 
-export class ListLeadsQuery {
+export class ListLeadsQuery extends LeadFilterDto {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
@@ -129,26 +190,6 @@ export class ListLeadsQuery {
   @Min(1)
   @Max(500)
   pageSize?: number = 20;
-
-  @IsOptional()
-  @IsString()
-  search?: string;
-
-  @IsOptional()
-  @IsIn(STATUS_VALUES)
-  status?: string;
-
-  @IsOptional()
-  @IsUUID()
-  ownerId?: string;
-
-  @IsOptional()
-  @IsString()
-  campaign?: string;
-
-  @IsOptional()
-  @IsString()
-  affiliate?: string;
 }
 
 export class CalendarQuery {
