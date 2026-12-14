@@ -447,7 +447,7 @@ export class LeadsService {
           city: null,
           status,
           source: cellText(base['Lead Source']) || null,
-          campaign: null,
+          campaign: cellText(base['Campaign']) || cellText(base['Campaign Name']) || cellText(base['Lead Source']) || null,
           affiliate: null,
         },
         ownerId,
